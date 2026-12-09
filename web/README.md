@@ -6,7 +6,7 @@ Wersja przeglądarkowa aplikacji MFIstmas filteRSS, publikowana na GitHub Pages.
 |---|---|
 | `index.html` | strona: płótno z obrazem z kamery i ekran startowy z opisem gestów |
 | `style.css` | wygląd ekranu startowego i czcionka DM Sans |
-| `js/main.js` | kamera, modele MediaPipe (dłonie i twarz), logika wyzwalania efektów, główna pętla rysowania |
+| `js/main.js` | kamera, modele MediaPipe (dłonie i twarz – także z daleka, na powiększonych wycinkach obrazu), logika wyzwalania efektów, główna pętla rysowania |
 | `js/gesty.js` | rozpoznawanie 4 gestów z 21 punktów dłoni, przeniesione 1:1 z `lustro/gesty.py` |
 | `js/quiz.js` | tryb QUIZ przeniesiony 1:1 z `lustro/quiz.py`: pytania, liczenie palców, ocena odpowiedzi, panel i przełącznik |
 | `js/efekty.js` | efekty nakładane na obraz: śnieg z zaspą, sanie, czapka, choinka, iskry, girlanda, logo, pasek gestów |

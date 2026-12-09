@@ -552,14 +552,22 @@ export function headPose(face, foreheadUp) {
   };
 }
 
+/**
+ * Czapka na głowie. Każda twarz ma swój "tor" z wygładzaniem zależnym od ruchu:
+ * drobne drgania detekcji (duże przy małej, odległej twarzy) są mocno tłumione,
+ * a szybki ruch głowy czapka śledzi od razu. Krótkie zgubienie twarzy (do
+ * TRACK_TTL) nie zdejmuje czapki – zostaje w ostatnim miejscu.
+ */
 export class HatEffect {
   static FADE = 0.25;
-  static TRACK_TTL = 0.5;
+  static TRACK_TTL = 1.2;                 // s – tor twarzy przeżywa tyle bez detekcji
+  static MAX_ANGLE = (35 * Math.PI) / 180; // większy przechył = błąd detekcji
+  static SMALL_EYES = 18;                 // px – przy mniejszym rozstawie oczu kąt jest wyciszany
 
   constructor(img, showTime, anchor, widthScale, foreheadUp) {
     this.img = scaled(img, Math.min(img.width, 700)); // rozsądne źródło do skalowania
     Object.assign(this, { showTime, anchor, widthScale, foreheadUp });
-    this.tracks = []; // {x, y, width, angle, seen}
+    this.tracks = []; // {x, y, width, angle (czapka), fx, fy, fw (twarz), seen}
     this.since = -1e9;
     this.until = -1;
     this.hand = null;
@@ -580,23 +588,8 @@ export class HatEffect {
       this.hand = null;
       return;
     }
-    if (faces) {
-      for (const face of faces) {
-        const pose = headPose(face, this.foreheadUp);
-        const t = { x: pose.forehead[0], y: pose.forehead[1], width: pose.faceWidth * this.widthScale, angle: pose.angle };
-        let best = null, bestD = t.width * 0.5;
-        for (const tr of this.tracks) {
-          const d = Math.hypot(tr.x - t.x, tr.y - t.y);
-          if (d < bestD) [best, bestD] = [tr, d];
-        }
-        if (!best) {
-          this.tracks.push({ ...t, seen: now });
-        } else {
-          // wygładzanie wykładnicze – czapka nie drga
-          for (const k of ["x", "y", "width", "angle"]) best[k] = best[k] * 0.45 + t[k] * 0.55;
-          best.seen = now;
-        }
-      }
+    if (faces) { // null = w tej klatce nie uruchamialiśmy detekcji
+      for (const face of faces) this.updateTrack(now, face);
       this.tracks = this.tracks.filter((tr) => now - tr.seen < HatEffect.TRACK_TTL);
     }
     if (peaceHand) {
@@ -608,6 +601,37 @@ export class HatEffect {
       else for (const k of ["x", "y", "width", "angle"]) this.hand[k] = this.hand[k] * 0.6 + t[k] * 0.4;
       this.handSeen = now;
     }
+  }
+
+  updateTrack(now, face) {
+    const pose = headPose(face, this.foreheadUp);
+    const eyeD = Math.hypot(face.eyeRight[0] - face.eyeLeft[0], face.eyeRight[1] - face.eyeLeft[1]);
+    const angle = clamp(pose.angle, -HatEffect.MAX_ANGLE, HatEffect.MAX_ANGLE) *
+      Math.min(1, eyeD / HatEffect.SMALL_EYES); // mała twarz -> kąt mało pewny
+    const t = {
+      x: pose.forehead[0], y: pose.forehead[1], width: pose.faceWidth * this.widthScale, angle,
+      fx: face.box.x + face.box.width / 2, fy: face.box.y + face.box.height / 2, fw: pose.faceWidth,
+    };
+    let best = null, bestD = Infinity;
+    for (const tr of this.tracks) {
+      const d = Math.hypot(tr.x - t.x, tr.y - t.y);
+      if (d < 0.8 * tr.width && d < bestD) [best, bestD] = [tr, d];
+    }
+    if (!best) {
+      this.tracks.push({ ...t, seen: now });
+      return;
+    }
+    // Wygładzanie zależne od ruchu: przesunięcie poniżej ~1/3 szerokości czapki to
+    // głównie szum detekcji (mała waga nowego pomiaru), duży ruch głowy – waga ~1.
+    const aPos = Math.min(1, 0.2 + (2.4 * bestD) / Math.max(best.width, 1));
+    const weights = { x: aPos, y: aPos, fx: aPos, fy: aPos, width: 0.15, fw: 0.15, angle: 0.2 };
+    for (const [k, a] of Object.entries(weights)) best[k] += a * (t[k] - best[k]);
+    best.seen = now;
+  }
+
+  /** [środek_x, środek_y, szerokość] śledzonych twarzy – tam szukamy ich w kolejnej klatce. */
+  headTargets() {
+    return this.tracks.map((t) => [t.fx, t.fy, t.fw]);
   }
 
   /** Punkt `anchor` obrazka trafia w (x, y); całość obrócona o `angle` wokół tego punktu. */

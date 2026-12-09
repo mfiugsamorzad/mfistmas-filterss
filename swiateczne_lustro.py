@@ -71,7 +71,7 @@ from lustro.gesty import (FIST, PEACE, THUMBS_UP, WAVE, Cooldown, GestureStabili
                           WaveTracker, classify_gesture, landmarks_to_array)
 from lustro.quiz import Quiz, QuizView
 from lustro.tekst import TextRenderer
-from lustro.twarz import FaceLocator, head_pose
+from lustro.twarz import FaceLocator, head_pose, search_regions
 
 # =============================================================================
 # KONFIGURACJA
@@ -116,8 +116,10 @@ HAT_ANCHOR_UV = (0.5, 0.85)   # punkt obrazka hat.png (ułamki szer./wys.), któ
 # Wielkość interfejsu (kafelki gestów, panel quizu, przycisk, logo) względem wysokości obrazu.
 # 1.0 = jak w pierwszej wersji; mniejsza wartość = mniejsze ramki (np. na dużym wyświetlaczu).
 UI_SCALE = 0.72
-FACE_DETECT_EVERY_N = 1       # MediaPipe Face Detection jest szybkie – co klatkę (płynne śledzenie)
-FACE_MODEL = 0                # 0 = twarze do ~2 m od kamery, 1 = do ~5 m
+FACE_DETECT_EVERY_N = 1
+FULL_FRAME_EVERY_N = 6        # gdy czapka już siedzi: cały kadr co tyle klatek (nowe twarze)       # MediaPipe Face Detection jest szybkie – co klatkę (płynne śledzenie)
+FACE_MODEL = 0                # 0 = model krótkiego zasięgu – najlepszy na powiększonych wycinkach,
+                              #     którymi szukamy twarzy z daleka (patrz lustro/twarz.py)
 
 
 # =============================================================================
@@ -373,10 +375,16 @@ def main() -> None:
                 return next((hi for hi in hand_infos if hi.gesture == gesture), None)
 
             # --- 3. Detekcja twarzy (tylko gdy czapka jest / zaraz będzie widoczna)
+            # Twarz szukamy na powiększonych wycinkach wokół śledzonych głów i przy
+            # dłoni ze znakiem V (twarze z daleka), a cały kadr przeszukujemy, gdy
+            # nikogo nie śledzimy, i co FULL_FRAME_EVERY_N klatek (nowe osoby z bliska).
             faces = None
             if use_face and (PEACE in active or scene.hat.visible(now)) \
                     and frame_idx % FACE_DETECT_EVERY_N == 0:
-                faces = faces_locator.locate(rgb, frame)
+                targets = scene.hat.head_targets()
+                regions = search_regions(targets, hand_with(PEACE), frame_idx)
+                full = not targets or frame_idx % FULL_FRAME_EVERY_N == 0
+                faces = faces_locator.locate(rgb, frame, regions, full_frame=full)
 
             # --- 4. Logika wyzwalania efektów (z cooldownem) ---------------
             # "Rozbłysk" iskier w miejscu dłoni, gdy gest właśnie się pojawił –
