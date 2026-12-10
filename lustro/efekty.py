@@ -613,7 +613,10 @@ class HatEffect:
       * punkt kotwiczenia czapki (anchor_uv – ułamek szerokości/wysokości
         obrazka, domyślnie środek otoku) ląduje na czole,
       * czapka obraca się razem z przechyleniem głowy (linia oczu).
-    Każda twarz ma swój "tor" z wygładzaniem wykładniczym (czapka nie drga).
+    Każda twarz ma swój "tor" z wygładzaniem zależnym od ruchu: drobne drgania
+    detekcji (duże przy małej, odległej twarzy) są mocno tłumione, a szybki ruch
+    głowy czapka śledzi od razu. Krótkie zgubienie twarzy (do TRACK_TTL) nie
+    zdejmuje czapki – zostaje w ostatnim miejscu.
 
     Gest V "zakłada" czapkę na show_time sekund (jak filtr na Instagramie –
     można opuścić rękę i pozować). Gdy w kadrze nie ma twarzy, czapka siedzi
@@ -621,7 +624,9 @@ class HatEffect:
     """
 
     FADE = 0.25
-    TRACK_TTL = 0.5  # tyle sekund tor twarzy przeżywa bez detekcji
+    TRACK_TTL = 1.2       # tyle sekund tor twarzy przeżywa bez detekcji
+    MAX_ANGLE = 35.0      # większy przechył głowy uznajemy za błąd detekcji
+    SMALL_EYES = 18.0     # przy rozstawie oczu poniżej tylu px kąt jest wyciszany
 
     def __init__(self, img: np.ndarray, show_time: float, anchor_uv=(0.5, 0.85),
                  width_scale: float = 1.6, forehead_up: float = 0.85):
@@ -630,7 +635,7 @@ class HatEffect:
         self.anchor_uv = anchor_uv
         self.width_scale = width_scale
         self.forehead_up = forehead_up
-        self.tracks: list = []        # [stan np.array([x, y, szer, kąt]), ostatnia detekcja]
+        self.tracks: list = []        # słowniki: x, y, w, ang (czapka), fx, fy, fw (twarz), seen
         self.since, self.until = -1e9, -1.0
         self.hand_state = None
         self.hand_seen = -1e9
@@ -649,20 +654,8 @@ class HatEffect:
 
         if faces is not None:  # None = w tej klatce nie uruchamialiśmy detekcji
             for face in faces:
-                pose = head_pose_fn(face, self.forehead_up)
-                target = np.array([pose.forehead[0], pose.forehead[1],
-                                   pose.face_width * self.width_scale, pose.angle], np.float32)
-                best, best_d = None, target[2] * 0.5
-                for tr in self.tracks:
-                    d = float(np.hypot(*(tr[0][:2] - target[:2])))
-                    if d < best_d:
-                        best, best_d = tr, d
-                if best is None:
-                    self.tracks.append([target, now])
-                else:
-                    best[0] = best[0] * 0.45 + target * 0.55
-                    best[1] = now
-            self.tracks = [t for t in self.tracks if now - t[1] < self.TRACK_TTL]
+                self._update_track(now, face, head_pose_fn(face, self.forehead_up))
+            self.tracks = [t for t in self.tracks if now - t["seen"] < self.TRACK_TTL]
 
         if peace_hand is not None:
             tips = (peace_hand.pts[8] + peace_hand.pts[12]) / 2
@@ -671,6 +664,36 @@ class HatEffect:
             target = np.array([tips[0], tips[1], peace_hand.hand_size * 2.0, angle], np.float32)
             self.hand_state = target if self.hand_state is None else self.hand_state * 0.6 + target * 0.4
             self.hand_seen = now
+
+    def _update_track(self, now, face, pose):
+        eye_d = float(np.hypot(*(face.eye_right - face.eye_left)))
+        angle = max(-self.MAX_ANGLE, min(self.MAX_ANGLE, pose.angle))
+        angle *= min(1.0, eye_d / self.SMALL_EYES)  # mała twarz -> kąt mało pewny
+        t = {"x": float(pose.forehead[0]), "y": float(pose.forehead[1]),
+             "w": pose.face_width * self.width_scale, "ang": angle,
+             "fx": face.box[0] + face.box[2] / 2, "fy": face.box[1] + face.box[3] / 2,
+             "fw": pose.face_width}
+        best, best_d = None, None
+        for tr in self.tracks:
+            d = math.hypot(tr["x"] - t["x"], tr["y"] - t["y"])
+            if d < 0.8 * tr["w"] and (best_d is None or d < best_d):
+                best, best_d = tr, d
+        if best is None:
+            self.tracks.append({**t, "seen": now})
+            return
+        # Wygładzanie zależne od ruchu: przesunięcie mniejsze niż ~1/3 szerokości
+        # czapki to głównie szum detekcji -> mała waga nowego pomiaru; duży ruch
+        # głowy -> waga bliska 1 (czapka nie "ciągnie się" za głową).
+        move = best_d / max(best["w"], 1.0)
+        a_pos = min(1.0, 0.2 + 2.4 * move)
+        for k, a in (("x", a_pos), ("y", a_pos), ("fx", a_pos), ("fy", a_pos),
+                     ("w", 0.15), ("fw", 0.15), ("ang", 0.2)):
+            best[k] += a * (t[k] - best[k])
+        best["seen"] = now
+
+    def head_targets(self) -> list:
+        """(środek_x, środek_y, szerokość) śledzonych twarzy – tam szukamy ich w kolejnej klatce."""
+        return [(t["fx"], t["fy"], t["fw"]) for t in self.tracks]
 
     def _draw_anchored(self, frame, x, y, width, angle, anchor_uv, opacity):
         """
@@ -692,8 +715,8 @@ class HatEffect:
             return
         opacity = max(0.0, min(1.0, (now - self.since) / self.FADE, (self.until - now) / self.FADE))
         if self.tracks:
-            for (x, y, width, angle), _ in self.tracks:
-                self._draw_anchored(frame, x, y, width, angle, self.anchor_uv, opacity)
+            for t in self.tracks:
+                self._draw_anchored(frame, t["x"], t["y"], t["w"], t["ang"], self.anchor_uv, opacity)
         elif self.hand_state is not None and now - self.hand_seen < 0.3:
             x, y, width, angle = self.hand_state
             self._draw_anchored(frame, x, y, width, angle, (0.5, 0.95), opacity)

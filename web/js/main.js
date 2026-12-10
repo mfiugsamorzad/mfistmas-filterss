@@ -88,7 +88,7 @@ const cooldown = new Cooldown(COOLDOWNS);
 const quiz = new Quiz();
 
 // Do testów: window.lustro.forceGestures = new Set(["PEACE"]) wymusza aktywne gesty.
-window.lustro = { state, quiz, forceGestures: null };
+window.lustro = { state, quiz, forceGestures: null, locateFaces: (...a) => locateFaces(...a) };
 
 function setStatus(text, isError = false) {
   statusEl.textContent = text;
@@ -178,7 +178,8 @@ async function loadModels() {
     }),
     createTask(FaceDetector, vision, {
       baseOptions: { modelAssetPath: FACE_MODEL },
-      runningMode: "VIDEO",
+      // IMAGE: ten sam detektor pracuje na całej klatce i na powiększonych wycinkach
+      runningMode: "IMAGE",
       minDetectionConfidence: 0.6, // wyższy próg = mniej "twarzy" w tle
     }).catch((err) => {
       console.warn("Detekcja twarzy niedostępna – czapka będzie nad palcami.", err);
@@ -252,6 +253,95 @@ function toCanvas(nx, ny) {
 // DETEKCJA (dłonie + twarz) I LOGIKA WYZWALANIA
 // =============================================================================
 
+// =============================================================================
+// TWARZE Z DALEKA – detekcja na powiększonych wycinkach (jak lustro/twarz.py)
+// =============================================================================
+// Detektor zmniejsza CAŁĄ klatkę do 128×128 px, więc twarz osoby stojącej 2–4 m
+// od kamery (50–120 px w obrazie 1280×720) staje się plamką kilku pikseli i nie
+// jest wykrywana. Dlatego przeszukujemy też wycinki o boku ok. 3,5–4 szerokości
+// twarzy: wokół śledzonych głów i (przy zakładaniu czapki) przy dłoni ze znakiem V.
+
+const FULL_FRAME_EVERY_N = 6; // gdy czapka już siedzi: cała klatka co tyle klatek (nowe twarze)
+const CROP_MAX = 192;         // bok wycinka przekazywanego detektorowi (px)
+const cropCanvas = document.createElement("canvas");
+const cropCtx = cropCanvas.getContext("2d");
+
+/** Kwadraty [x0, y0, x1, y1] (piksele płótna) do przeszukania w tej klatce. */
+function searchRegions(headTargets, hand, frameIdx) {
+  const square = (cx, cy, size) => [cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2];
+  const minSize = 0.17 * canvas.height;
+  const regions = headTargets.map(([cx, cy, fw]) => square(cx, cy, Math.max(3.5 * fw, minSize)));
+  if (!headTargets.length && hand) {
+    // Szerokość twarzy ≈ 1,6 "rozmiaru dłoni", więc wycinek 6 × rozmiar dłoni ≈ 3,75
+    // szerokości twarzy. Głowa jest zwykle obok dłoni z V: nad nią, z lewej lub z prawej –
+    // sprawdzamy jednego kandydata na klatkę, na zmianę.
+    const s = hand.handSize, [hx, hy] = hand.palmCenter;
+    const candidates = [[hx, hy - 0.5 * s], [hx - 3.5 * s, hy - 0.5 * s], [hx + 3.5 * s, hy - 0.5 * s]];
+    regions.push(square(...candidates[frameIdx % candidates.length], 6 * s));
+  }
+  return regions;
+}
+
+/**
+ * Wynik detektora -> twarz we współrzędnych płótna. (sx, sy, sw, sh) to fragment
+ * klatki kamery (piksele wideo), na którym działał detektor, a imgW × imgH –
+ * rozmiar obrazu podanego detektorowi.
+ */
+function toFace(d, sx, sy, sw, sh, imgW, imgH) {
+  const L = state.layout;
+  const kp = (i) => toCanvas((sx + d.keypoints[i].x * sw) / L.vw, (sy + d.keypoints[i].y * sh) / L.vh);
+  const e1 = kp(0), e2 = kp(1); // 0, 1 = oczy
+  const bb = d.boundingBox;
+  const vx = sx + (bb.originX * sw) / imgW, vy = sy + (bb.originY * sh) / imgH;
+  const vwid = (bb.width * sw) / imgW, vhei = (bb.height * sh) / imgH;
+  return {
+    eyeLeft: e1[0] <= e2[0] ? e1 : e2,
+    eyeRight: e1[0] <= e2[0] ? e2 : e1,
+    box: {
+      x: L.cw - (L.ox + ((vx + vwid) / L.vw) * L.dw), // odbicie lustrzane
+      y: L.oy + (vy / L.vh) * L.dh,
+      width: (vwid / L.vw) * L.dw,
+      height: (vhei / L.vh) * L.dh,
+    },
+  };
+}
+
+/** Ta sama twarz znaleziona w kilku wycinkach -> zostaje jedna (największa). */
+function dedupeFaces(faces) {
+  const c = (f) => [f.box.x + f.box.width / 2, f.box.y + f.box.height / 2];
+  const kept = [];
+  for (const f of faces.sort((a, b) => b.box.width - a.box.width)) {
+    const [fx, fy] = c(f);
+    if (kept.every((k) => Math.hypot(fx - c(k)[0], fy - c(k)[1]) > 0.5 * Math.max(f.box.width, k.box.width))) kept.push(f);
+  }
+  return kept;
+}
+
+function locateFaces(regions, fullFrame) {
+  const L = state.layout;
+  const faces = [];
+  if (fullFrame) {
+    const det = state.faceDetector.detect(video);
+    for (const d of det.detections || []) faces.push(toFace(d, 0, 0, L.vw, L.vh, L.vw, L.vh));
+  }
+  for (const [x0, y0, x1, y1] of regions) {
+    // kwadrat na płótnie (odbitym lustrzanie) -> prostokąt w klatce kamery
+    const sx = Math.max(0, ((L.cw - x1 - L.ox) / L.dw) * L.vw);
+    const ex = Math.min(L.vw, ((L.cw - x0 - L.ox) / L.dw) * L.vw);
+    const sy = Math.max(0, ((y0 - L.oy) / L.dh) * L.vh);
+    const ey = Math.min(L.vh, ((y1 - L.oy) / L.dh) * L.vh);
+    const sw = ex - sx, sh = ey - sy;
+    if (sw < 24 || sh < 24) continue;
+    const k = CROP_MAX / Math.max(sw, sh);
+    cropCanvas.width = Math.round(sw * k);
+    cropCanvas.height = Math.round(sh * k);
+    cropCtx.drawImage(video, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height);
+    const det = state.faceDetector.detect(cropCanvas);
+    for (const d of det.detections || []) faces.push(toFace(d, sx, sy, sw, sh, cropCanvas.width, cropCanvas.height));
+  }
+  return dedupeFaces(faces);
+}
+
 function detect(nowMs, now) {
   const scene = state.scene;
   const res = state.handLandmarker.detectForVideo(video, nowMs);
@@ -267,26 +357,19 @@ function detect(nowMs, now) {
     if (quiz.score % 3 === 0 && !scene.santa.active) scene.santa.trigger(now); // co 3. dobra odpowiedź – sanie!
   }
 
-  // Twarz – tylko gdy czapka jest lub zaraz będzie widoczna (oszczędność mocy)
+  const handWith = (g) => state.hands.find((h) => h.gesture === g) || null;
+
+  // Twarz – tylko gdy czapka jest lub zaraz będzie widoczna (oszczędność mocy).
+  // Wycinki wokół śledzonych głów i przy dłoni z V; cała klatka, gdy nikogo nie
+  // śledzimy, i co FULL_FRAME_EVERY_N klatek (nowe osoby z bliska).
+  state.frameIdx = (state.frameIdx || 0) + 1;
   state.faces = null;
   if (state.useFace && state.faceDetector && (state.active.has(PEACE) || scene.hat.visible(now))) {
-    const L = state.layout;
-    const det = state.faceDetector.detectForVideo(video, nowMs);
-    state.faces = (det.detections || []).map((d) => {
-      const e1 = toCanvas(d.keypoints[0].x, d.keypoints[0].y); // 0, 1 = oczy
-      const e2 = toCanvas(d.keypoints[1].x, d.keypoints[1].y);
-      const bb = d.boundingBox; // w pikselach klatki kamery
-      const width = (bb.width / L.vw) * L.dw;
-      const left = L.cw - (L.ox + ((bb.originX + bb.width) / L.vw) * L.dw);
-      return {
-        eyeLeft: e1[0] <= e2[0] ? e1 : e2,
-        eyeRight: e1[0] <= e2[0] ? e2 : e1,
-        box: { x: left, y: L.oy + (bb.originY / L.vh) * L.dh, width, height: (bb.height / L.vh) * L.dh },
-      };
-    });
+    const targets = scene.hat.headTargets();
+    const regions = searchRegions(targets, handWith(PEACE), state.frameIdx);
+    const full = !targets.length || state.frameIdx % FULL_FRAME_EVERY_N === 0;
+    state.faces = locateFaces(regions, full);
   }
-
-  const handWith = (g) => state.hands.find((h) => h.gesture === g) || null;
 
   // Rozbłysk iskier w miejscu dłoni, gdy gest właśnie się pojawił
   for (const g of state.active) {
